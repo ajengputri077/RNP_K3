@@ -1,0 +1,764 @@
+---
+title: "Analisis Konsentrasi PM2.5 di Beijing"
+subtitle: "Kelompok 3 - Tugas Besar Regresi Nonparametrik"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    toc_depth: 3
+    code_folding: show
+    theme: readable
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                      fig.width = 9, fig.height = 5, fig.align = "center")
+```
+
+# Data dan tujuan penelitian
+
+Data Beijing PM2.5 (UCI, 2010–2014) digunakan untuk memprediksi konsentrasi PM2.5 dari cuaca dan waktu pengamatan. Lima model utama dengan prediktor hasil penyaringan dibandingkan. OLS sembilan prediktor dan GAM dengan satu interaksi menjadi pembanding tambahan sesuai ketentuan tugas. AR(1) menjadi percobaan tambahan untuk menangani autokorelasi. Hasilnya dapat digunakan oleh pengelola pemantauan kualitas udara sebagai informasi pendukung ketika kondisi cuaca dan waktu diketahui. Tujuan penelitian adalah prediksi titik, bukan ramalan beberapa jam ke depan atau kesimpulan kausal. Simpan CSV `PRSA_data_2010.1.1-2014.12.31.csv` dalam folder yang sama dengan Rmd.
+
+```{r data}
+# install.packages(c("ggplot2", "mgcv", "glmnet", "car", "lmtest", "knitr", "rmarkdown"))
+library(ggplot2)
+library(mgcv)
+library(glmnet)
+library(car)
+library(lmtest)
+library(knitr)
+set.seed(2026)
+
+file_csv <- "PRSA_data_2010.1.1-2014.12.31.csv"
+if (!file.exists(file_csv)) stop("Letakkan dataset CSV asli dalam folder yang sama dengan file Rmd.")
+data <- read.csv(file_csv,
+                 na.strings = c("NA", ""))
+dim(data)
+head(data)
+str(data)
+
+kamus <- data.frame(
+  Variabel = c("pm2.5", "DEWP", "TEMP", "PRES", "cbwd", "Iws", "Is", "Ir",
+               "month", "hour", "year", "day", "No"),
+  Keterangan = c("Konsentrasi PM2.5", "Suhu titik embun", "Suhu udara",
+                 "Tekanan udara", "Arah angin", "Kecepatan angin kumulatif",
+                 "Jam salju kumulatif", "Jam hujan kumulatif", "Bulan", "Jam",
+                 "Tahun", "Hari dalam bulan", "Nomor urut"),
+  Satuan = c("ug/m3", "°C", "°C", "hPa", "Kategori", "m/s kumulatif", "Jam",
+             "Jam", "1–12", "0–23", "Tahun", "1–31", "-"),
+  Peran = c("Respons", rep("Prediktor", 9), "Waktu", "Waktu", "ID")
+)
+kable(kamus)
+
+colSums(is.na(data))
+sum(duplicated(data))
+sum(duplicated(data[c("year", "month", "day", "hour")]))
+
+# Persentase nilai PM2.5 yang hilang
+mean(is.na(data$pm2.5)) * 100
+
+# Buang baris dengan nilai hilang; tidak mengisi respons dengan nilai buatan
+bersih <- na.omit(data)
+bersih <- bersih[order(bersih$year, bersih$month, bersih$day, bersih$hour), ]
+bersih$cbwd <- factor(bersih$cbwd, levels = c("cv", "NE", "NW", "SE"))
+
+# Waktu pengamatan dipakai untuk mempertahankan jarak jam pada diagnostik ACF
+# UTC hanya sebagai acuan indeks waktu, bukan konversi zona waktu pengamatan.
+bersih$waktu <- as.POSIXct(sprintf("%04d-%02d-%02d %02d:00:00",
+                       bersih$year, bersih$month, bersih$day, bersih$hour),
+                       tz = "UTC")
+stopifnot(!anyNA(bersih$waktu), !anyDuplicated(bersih$waktu))
+
+dim(bersih)
+table(bersih$year)
+```
+
+Data hilang dibuang karena respons tidak diketahui. Observasi diurutkan menurut waktu. UTC hanya dipakai sebagai indeks jam, bukan konversi zona waktu. Penghapusan data hilang dapat menimbulkan bias bila kehilangan data bergantung pada tingkat polusi.
+
+# Pembagian dan transformasi data
+
+2010–2012 untuk estimasi awal, penyaringan prediktor dan CV; 2013 untuk validasi dan pemilihan lambda; 2010–2013 untuk estimasi akhir; 2014 untuk uji. Respons ditransformasi dengan log(PM2.5 + 1). Transformasi balik sederhana belum tentu menghasilkan estimasi rata-rata yang bebas bias.
+
+```{r pembagian, fig.height=4}
+latih_awal <- subset(bersih, year <= 2012)
+validasi <- subset(bersih, year == 2013)
+latih <- subset(bersih, year <= 2013)
+uji <- subset(bersih, year == 2014)
+jumlah <- c(nrow(latih_awal), nrow(validasi), nrow(uji))
+kable(data.frame(Data = c("Latih awal 2010–2012", "Validasi 2013", "Uji 2014"),
+                 Jumlah = jumlah, Persen = round(100 * jumlah / nrow(bersih), 2)))
+kable(data.frame(Data = c("Pengembangan 2010–2013", "Uji akhir 2014"),
+                 Jumlah = c(nrow(latih), nrow(uji)),
+                 Persen = round(100 * c(nrow(latih), nrow(uji)) / nrow(bersih), 2)))
+stopifnot(max(latih_awal$waktu) < min(validasi$waktu),
+          max(latih$waktu) < min(uji$waktu))
+
+par(mfrow = c(1, 2))
+hist(latih_awal$pm2.5, breaks = 40, main = "PM2.5 asli", xlab = "ug/m3")
+hist(log1p(latih_awal$pm2.5), breaks = 40, main = "PM2.5 log", xlab = "log(PM2.5 + 1)")
+par(mfrow = c(1, 1))
+latih_awal$Y <- log1p(latih_awal$pm2.5)
+validasi$Y <- log1p(validasi$pm2.5)
+latih$Y <- log1p(latih$pm2.5)
+```
+
+# Eksplorasi
+
+Dugaan awal: efek suhu, tekanan dan titik embun dapat nonlinear; angin dan hujan dapat menurunkan polusi; bulan dan jam mempunyai pola siklik; arah angin dapat membedakan rata-rata respons. Dugaan ini perlu diperiksa dari kurva, bukan ditafsirkan sebagai sebab-akibat.
+
+```{r deskriptif}
+numerik <- c("DEWP", "TEMP", "PRES", "Iws", "Is", "Ir", "month", "hour")
+summary(latih_awal[c("pm2.5", "Y", numerik)])
+table(latih_awal$cbwd)
+
+korelasi <- cor(latih_awal[c("Y", numerik)])
+kable(round(korelasi, 3))
+```
+
+```{r smoothing, fig.height=10}
+ind <- unique(round(seq(1, nrow(latih_awal), length.out = min(3000, nrow(latih_awal)))))
+visual <- latih_awal[ind, ]
+plot_data <- stack(visual[numerik])
+plot_data$Y <- rep(visual$Y, length(numerik))
+
+ggplot(plot_data, aes(x = values, y = Y)) +
+  geom_point(alpha = 0.15, size = 0.7) +
+  geom_smooth(method = "gam", formula = y ~ s(x, bs = "tp", k = 5),
+              method.args = list(method = "REML"), se = FALSE, color = "blue") +
+  facet_wrap(~ ind, scales = "free_x", ncol = 2) +
+  labs(x = "Prediktor", y = "log(PM2.5 + 1)") + theme_minimal()
+
+ggplot(latih_awal, aes(cbwd, Y)) + geom_boxplot() +
+  labs(x = "Arah angin", y = "log(PM2.5 + 1)") + theme_minimal()
+```
+
+```{r pola-waktu, fig.height=4}
+rata_bulan <- aggregate(pm2.5 ~ month, latih_awal, mean)
+rata_jam <- aggregate(pm2.5 ~ hour, latih_awal, mean)
+par(mfrow = c(1, 2))
+plot(rata_bulan, type = "b", xlab = "Bulan", ylab = "Rata-rata PM2.5 (ug/m3)")
+plot(rata_jam, type = "b", xlab = "Jam", ylab = "Rata-rata PM2.5 (ug/m3)")
+par(mfrow = c(1, 1))
+```
+
+# OLS dan penyaringan prediktor
+
+VIF > 5 (ambang konservatif penelitian) dan observed concurvity > 0,8 (ambang kerja, bukan aturan universal) diperiksa pada data latih awal. Prediktor dengan nilai tertinggi yang melewati ambang dikeluarkan satu per satu. Untuk faktor digunakan GVIF^(1/Df). Lima model utama memakai prediktor yang tersisa; regularisasi tetap dapat menyusutkan atau menyeleksi prediktor tersebut. OLS lengkap menggunakan semua sembilan prediktor sebagai patokan tersendiri. Perbedaan akurasi OLS lengkap dan model enam prediktor tidak dapat diatribusikan hanya pada metode, karena masukan berbeda.
+
+```{r vif}
+prediktor_awal <- c("DEWP", "TEMP", "PRES", "cbwd", "Iws", "Is", "Ir",
+                    "month", "hour")
+prediktor <- prediktor_awal
+rumus_linear <- function(x) reformulate(x, response = "Y")
+vif_setara <- function(model) {
+  v <- car::vif(model)
+  if (is.matrix(v)) setNames(v[, "GVIF"]^(1/v[, "Df"]), rownames(v)) else v
+}
+batas_vif <- 5
+fit_awal <- lm(rumus_linear(prediktor), data = latih_awal)
+ols9_awal <- fit_awal
+summary(ols9_awal)
+round(vif_setara(ols9_awal), 4)
+
+repeat {
+  v <- vif_setara(fit_awal)
+  calon <- names(v)[v > batas_vif]
+  if (length(calon) == 0 || length(prediktor) <= 2) break
+  buang <- calon[which.max(v[calon])]
+  cat("Dikeluarkan karena VIF:", buang, "=", round(v[buang], 4), "\n")
+  prediktor <- setdiff(prediktor, buang)
+  fit_awal <- lm(rumus_linear(prediktor), data = latih_awal)
+}
+round(vif_setara(fit_awal), 4)
+```
+
+```{r concurvity}
+rumus_gam <- function(x) {
+  bagian <- sapply(x, function(v) {
+    if (v == "month") return('s(month, bs = "cc", k = 12)')
+    if (v == "hour") return('s(hour, bs = "cc", k = 24)')
+    if (v == "Iws") return('s(Iws, bs = "tp", k = 20)')
+    if (v == "cbwd") return("cbwd")
+    paste0('s(', v, ', bs = "tp")')
+  })
+  reformulate(bagian, response = "Y")
+}
+batas_siklus <- list(month = c(0.5, 12.5), hour = c(0, 24))
+fit_gam <- function(data, x) {
+  gam(rumus_gam(x), data = data, family = gaussian(), method = "REML",
+      knots = batas_siklus[intersect(names(batas_siklus), x)])
+}
+batas_concurvity <- 0.8
+gam_awal <- fit_gam(latih_awal, prediktor)
+kable(round(concurvity(gam_awal, full = TRUE), 4))
+
+repeat {
+  con <- concurvity(gam_awal, full = TRUE)["observed", ]
+  names(con) <- sub("^s\\((.*)\\)$", "\\1", names(con))
+  # Kolom para mewakili komponen parametrik; cbwd adalah satu-satunya faktor.
+  names(con)[names(con) == "para"] <- "cbwd"
+  calon <- intersect(names(con)[is.finite(con) & con > batas_concurvity], prediktor)
+  if (length(calon) == 0 || length(prediktor) <= 2) break
+  buang <- calon[which.max(con[calon])]
+  cat("Dikeluarkan karena concurvity observed:", buang, "=",
+      round(con[buang], 4), "\n")
+  prediktor <- setdiff(prediktor, buang)
+  gam_awal <- fit_gam(latih_awal, prediktor)
+}
+cat("Prediktor yang dipertahankan:\n")
+print(prediktor)
+cat("Prediktor yang dikeluarkan:\n")
+print(setdiff(prediktor_awal, prediktor))
+kable(round(concurvity(gam_awal, full = TRUE), 4))
+formula_linear <- rumus_linear(prediktor)
+print(formula_linear)
+print(rumus_gam(prediktor))
+```
+
+```{r ols}
+ols_awal <- lm(formula_linear, data = latih_awal)
+model_ols <- lm(formula_linear, data = latih)
+summary(model_ols)
+round(vif_setara(model_ols), 4)
+
+# OLS lengkap: estimasi akhir 2010–2013 tanpa mengeluarkan prediktor.
+model_ols9 <- lm(rumus_linear(prediktor_awal), data = latih)
+summary(model_ols9)
+round(vif_setara(model_ols9), 4)
+```
+
+# GAM
+
+GAM menggunakan fungsi smooth. Basis thin plate untuk cuaca, cyclic untuk bulan dan jam dengan batas 0,5–12,5 dan 0–24. Kehalusan dipilih dengan REML. k Iws sudah dinaikkan dari 10 menjadi 20 karena pemeriksaan awal; k-index rendah juga dapat berkaitan dengan autokorelasi. EDF mendekati 1 pada smooth biasa menunjukkan efek mendekati linear.
+
+```{r gam, fig.height=9}
+model_gam <- fit_gam(latih, prediktor)
+summary(model_gam)
+kable(round(summary(model_gam)$s.table, 4))
+
+plot(model_gam, pages = 1, shade = TRUE, seWithMean = TRUE)
+
+set.seed(2026)
+par(mfrow = c(2, 2))
+gam.check(model_gam, k.sample = 5000, k.rep = 400)
+par(mfrow = c(1, 1))
+kable(round(concurvity(model_gam, full = TRUE), 4))
+```
+
+## GAM dengan interaksi tekanan dan angin
+
+Satu kandidat interaksi `ti(PRES, Iws)` menguji dugaan bahwa hubungan angin dengan PM2.5 dapat berbeda menurut tekanan udara. Efek utama tetap dipertahankan. Basis dan REML sama dengan GAM standar, dengan k interaksi 5 untuk masing-masing dimensi. Interaksi dibandingkan pada validasi 2013 dan data uji 2014. Data uji sudah pernah dilihat, sehingga perbandingan ini merupakan evaluasi tambahan eksploratif. P-value smooth perlu ditafsirkan hati-hati karena residual dapat berkorelasi.
+
+```{r gam-interaksi, fig.height=6}
+stopifnot(all(c("PRES", "Iws") %in% prediktor))
+rumus_interaksi <- update(rumus_gam(prediktor), . ~ . +
+  ti(PRES, Iws, bs = c("tp", "tp"), k = c(5, 5)))
+fit_interaksi <- function(dat) {
+  mgcv::gam(rumus_interaksi, data = dat, family = gaussian(),
+            method = "REML", knots = batas_siklus[intersect(names(batas_siklus), prediktor)])
+}
+gam_interaksi_awal <- fit_interaksi(latih_awal)
+model_gam_interaksi <- fit_interaksi(latih)
+summary(model_gam_interaksi)
+set.seed(2026)
+par(mfrow = c(2, 2))
+gam.check(model_gam_interaksi, k.sample = 5000, k.rep = 400)
+par(mfrow = c(1, 1))
+kable(round(concurvity(model_gam_interaksi, full = TRUE), 4))
+vis.gam(model_gam_interaksi, view = c("PRES", "Iws"),
+        plot.type = "contour", too.far = 0.1,
+        main = "Prediksi log PM2.5: tekanan dan angin")
+```
+
+# Ridge dan LASSO
+
+Ridge (alpha = 0) memakai penalti L2 dan LASSO (alpha = 1) memakai L1. glmnet menstandardisasi prediktor. Tahun 2010 menjadi latih awal; 2011–2012 dibagi menjadi 10 blok waktu. Model setiap fold dilatih hanya dengan data sebelum blok validasi. Penyaringan prediktor telah dilakukan pada 2010–2012, sehingga CV tidak sepenuhnya nested. Lambda.min meminimumkan MSE log; lambda.1se adalah lambda terbesar dalam satu standard error dari minimum (pendekatan pada fold yang berkaitan). Keduanya dibandingkan pada validasi 2013 dengan RMSE asli; bila sama pilih lambda.1se. Uji 2014 tidak dipakai untuk tuning.
+
+```{r matriks-dan-fold}
+X_awal <- model.matrix(formula_linear, data = latih_awal)[, -1, drop = FALSE]
+X_latih <- model.matrix(formula_linear, data = latih)[, -1, drop = FALSE]
+X_validasi <- model.matrix(formula_linear, data = validasi)[, -1, drop = FALSE]
+stopifnot(identical(colnames(X_awal), colnames(X_latih)),
+          identical(colnames(X_awal), colnames(X_validasi)))
+y_awal <- latih_awal$Y
+y_latih <- latih$Y
+
+fold <- rep(0L, nrow(latih_awal))
+idx <- which(latih_awal$year >= 2011)
+fold[idx] <- as.integer(cut(seq_along(idx), breaks = 10, labels = FALSE))
+kable(data.frame(Fold = 1:10,
+                 Latih = sapply(1:10, function(i) sum(fold < i)),
+                 Validasi = sapply(1:10, function(i) sum(fold == i))))
+```
+
+```{r cv, fig.height=4}
+grid_lambda <- 10^seq(2, -8, length.out = 151)
+cv_waktu <- function(alpha) {
+  mse <- matrix(NA_real_, nrow = 10, ncol = length(grid_lambda))
+  for (i in 1:10) {
+    tr <- fold < i
+    va <- fold == i
+    fit <- glmnet(X_awal[tr, , drop = FALSE], y_awal[tr], alpha = alpha,
+                  lambda = grid_lambda, standardize = TRUE)
+    pred <- predict(fit, newx = X_awal[va, , drop = FALSE], s = grid_lambda)
+    mse[i, ] <- colMeans((y_awal[va] - pred)^2)
+  }
+  rata <- colMeans(mse)
+  se <- apply(mse, 2, sd) / sqrt(10)
+  i_min <- which.min(rata)
+  i_1se <- which(rata <= rata[i_min] + se[i_min])[1]
+  list(lambda.min = grid_lambda[i_min], lambda.1se = grid_lambda[i_1se],
+       mse = rata, se = se)
+}
+cv_ridge <- cv_waktu(0)
+cv_lasso <- cv_waktu(1)
+kable(data.frame(Metode = c("Ridge", "LASSO"),
+                 lambda.min = c(cv_ridge$lambda.min, cv_lasso$lambda.min),
+                 lambda.1se = c(cv_ridge$lambda.1se, cv_lasso$lambda.1se)), digits = 7)
+
+par(mfrow = c(1, 2))
+for (nama in c("Ridge", "LASSO")) {
+  cv <- if (nama == "Ridge") cv_ridge else cv_lasso
+  plot(grid_lambda, cv$mse, log = "x", type = "l", main = nama,
+       xlab = "Lambda", ylab = "MSE validasi log")
+  abline(v = cv$lambda.min, col = "blue", lty = 2)
+  abline(v = cv$lambda.1se, col = "red", lty = 3)
+}
+par(mfrow = c(1, 1))
+for (nama in c("Ridge", "LASSO")) {
+  cv <- if (nama == "Ridge") cv_ridge else cv_lasso
+  cat(nama, "- lambda.min berada di batas grid:",
+      cv$lambda.min %in% range(grid_lambda), "\n")
+}
+```
+
+```{r regularisasi}
+# Model awal 2010–2012
+ridge_awal <- glmnet(X_awal, y_awal, alpha = 0, lambda = grid_lambda, standardize = TRUE)
+lasso_awal <- glmnet(X_awal, y_awal, alpha = 1, lambda = grid_lambda, standardize = TRUE)
+
+# Bandingkan lambda.min dan lambda.1se pada 2013
+banding_lambda <- function(model, cv, metode) {
+  lambda_calon <- c(cv$lambda.min, cv$lambda.1se)
+  pred <- predict(model, newx = X_validasi, s = lambda_calon)
+  pred <- pmax(expm1(pred), 0)
+  data.frame(Metode = metode, Pilihan = c("lambda.min", "lambda.1se"),
+    Lambda = lambda_calon,
+    RMSE_validasi = sqrt(colMeans((validasi$pm2.5 - pred)^2)),
+    MAE_validasi = colMeans(abs(validasi$pm2.5 - pred)))
+}
+tabel_lambda_ridge <- banding_lambda(ridge_awal, cv_ridge, "Ridge")
+tabel_lambda_lasso <- banding_lambda(lasso_awal, cv_lasso, "LASSO")
+kable(rbind(tabel_lambda_ridge, tabel_lambda_lasso), digits = 8, row.names = FALSE)
+
+pilihan_ridge <- if (tabel_lambda_ridge$RMSE_validasi[1] < tabel_lambda_ridge$RMSE_validasi[2]) 1 else 2
+pilihan_lasso <- if (tabel_lambda_lasso$RMSE_validasi[1] < tabel_lambda_lasso$RMSE_validasi[2]) 1 else 2
+lambda_ridge <- tabel_lambda_ridge$Lambda[pilihan_ridge]
+lambda_lasso <- tabel_lambda_lasso$Lambda[pilihan_lasso]
+cat("Lambda akhir Ridge:", lambda_ridge, "\n")
+cat("Lambda akhir LASSO:", lambda_lasso, "\n")
+
+# Model akhir 2010–2013
+model_ridge <- glmnet(X_latih, y_latih, alpha = 0, lambda = grid_lambda, standardize = TRUE)
+model_lasso <- glmnet(X_latih, y_latih, alpha = 1, lambda = grid_lambda, standardize = TRUE)
+b_ridge <- as.matrix(coef(model_ridge, s = lambda_ridge))
+b_lasso <- as.matrix(coef(model_lasso, s = lambda_lasso))
+kable(data.frame(Koefisien = rownames(b_ridge), Ridge = b_ridge[, 1],
+                 LASSO = b_lasso[, 1]), digits = 6, row.names = FALSE)
+```
+
+```{r jalur-koefisien, fig.height=4}
+par(mfrow = c(1, 2))
+plot(model_ridge, xvar = "lambda", main = "Ridge")
+abline(v = log(lambda_ridge), col = "blue", lty = 2)
+plot(model_lasso, xvar = "lambda", main = "LASSO")
+abline(v = log(lambda_lasso), col = "blue", lty = 2)
+par(mfrow = c(1, 1))
+
+b_min <- as.matrix(coef(model_lasso, s = cv_lasso$lambda.min))
+b_1se <- as.matrix(coef(model_lasso, s = cv_lasso$lambda.1se))
+seleksi <- data.frame(Koefisien = rownames(b_lasso)[-1],
+                      lambda_min = b_min[-1, 1], lambda_1se = b_1se[-1, 1],
+                      lambda_final = b_lasso[-1, 1])
+kable(seleksi, digits = 6)
+aktif <- seleksi$Koefisien[seleksi$lambda_final != 0]
+variabel_aktif <- unique(ifelse(grepl("^cbwd", aktif), "cbwd", aktif))
+cat("Dipertahankan oleh LASSO:\n"); print(variabel_aktif)
+cat("Dibuang oleh LASSO setelah penyaringan awal:\n"); print(setdiff(prediktor, variabel_aktif))
+```
+
+# GAM berpenalti
+
+GAM standar sudah memiliki penalti kehalusan. `select = TRUE` menambahkan penalti seleksi (Minggu 11, slide 34 dan 39). Basis, prediktor dan REML sama. Smooth aktif jika EDF > 0,5 (slide 36). Kriteria ini hanya merangkum seleksi efektif, bukan membuang variabel manual atau melakukan refit. Faktor parametrik cbwd, bila tersisa, dihitung sebagai masukan tetap.
+
+```{r gam-penalti}
+fit_gam_penalti <- function(data, x) {
+  mgcv::gam(rumus_gam(x), data = data, family = gaussian(),
+            method = "REML", select = TRUE,
+            knots = batas_siklus[intersect(names(batas_siklus), x)])
+}
+gam_penalti_awal <- fit_gam_penalti(latih_awal, prediktor)
+model_gam_penalti <- fit_gam_penalti(latih, prediktor)
+summary(model_gam_penalti)
+cat("Konvergensi GAM berpenalti:", model_gam_penalti$converged, "\n")
+```
+
+```{r seleksi-gam}
+edf_smooth <- summary(model_gam_penalti)$s.table[, "edf"]
+nama_smooth <- sub("^s\\((.*)\\)$", "\\1", names(edf_smooth))
+tabel_seleksi_gam <- data.frame(
+  Variabel = nama_smooth, EDF = as.numeric(edf_smooth),
+  Status = ifelse(edf_smooth > 0.5, "Aktif", "Tidak aktif"))
+kable(tabel_seleksi_gam, digits = 6, row.names = FALSE)
+
+variabel_aktif_gam <- c(nama_smooth[edf_smooth > 0.5], intersect("cbwd", prediktor))
+stopifnot(all(variabel_aktif_gam %in% prediktor))
+variabel_tidak_aktif_gam <- setdiff(prediktor, variabel_aktif_gam)
+jumlah_aktif_gam <- length(variabel_aktif_gam)
+# Bandingkan hasil seleksi dengan LASSO linear.
+tabel_seleksi <- data.frame(Variabel = prediktor,
+  LASSO = ifelse(prediktor %in% variabel_aktif, "Aktif", "Tidak aktif"),
+  GAM_Penalti = ifelse(prediktor %in% variabel_aktif_gam, "Aktif", "Tidak aktif"))
+kable(tabel_seleksi, row.names = FALSE)
+```
+
+```{r kurva-dan-check-penalti, fig.height=9}
+plot(model_gam_penalti, pages = 1, shade = TRUE, seWithMean = TRUE)
+
+set.seed(2026)
+par(mfrow = c(2, 2))
+gam.check(model_gam_penalti, k.sample = 5000, k.rep = 400)
+par(mfrow = c(1, 1))
+kable(round(concurvity(model_gam_penalti, full = TRUE), 4))
+```
+
+# Validasi tahun 2013
+
+Evaluasi internal semua model; bagi Ridge dan LASSO, tahun ini juga dipakai untuk memilih lambda akhir, sehingga bukan uji independen.
+
+```{r validasi}
+rmse <- function(y, p) sqrt(mean((y - p)^2))
+mae <- function(y, p) mean(abs(y - p))
+ke_asli <- function(x) pmax(expm1(x), 0)
+pred_validasi <- data.frame(
+  OLS = as.numeric(predict(ols_awal, newdata = validasi)),
+  GAM = as.numeric(predict(gam_awal, newdata = validasi, type = "response")),
+  Ridge = as.numeric(predict(ridge_awal, newx = X_validasi, s = lambda_ridge)),
+  LASSO = as.numeric(predict(lasso_awal, newx = X_validasi, s = lambda_lasso)),
+  GAM_Penalti = as.numeric(predict(gam_penalti_awal, newdata = validasi, type = "response")),
+  OLS_9 = as.numeric(predict(ols9_awal, newdata = validasi)),
+  GAM_Interaksi = as.numeric(predict(gam_interaksi_awal, newdata = validasi, type = "response")))
+kable(data.frame(Model = names(pred_validasi),
+  RMSE = sapply(pred_validasi, function(p) rmse(validasi$pm2.5, ke_asli(p))),
+  MAE = sapply(pred_validasi, function(p) mae(validasi$pm2.5, ke_asli(p))),
+  row.names = NULL), digits = 4)
+```
+
+# Evaluasi uji tahun 2014
+
+Bandingkan RMSE dan MAE pada skala asli, observasi yang sama. EDF OLS dan LASSO adalah rank desain (LASSO hanya kolom aktif), EDF GAM jumlah EDF, dan EDF Ridge dihitung dari singular value desain terstandardisasi. Tahun 2014 telah dilihat pada analisis sebelumnya; bukan uji baru yang independen.
+
+```{r evaluasi}
+# Respons uji tidak digunakan dalam pembentukan desain prediktor.
+X_uji <- model.matrix(delete.response(terms(formula_linear)), data = uji)[, -1, drop = FALSE]
+stopifnot(identical(colnames(X_latih), colnames(X_uji)))
+pred_log <- data.frame(
+  OLS = as.numeric(predict(model_ols, newdata = uji)),
+  GAM = as.numeric(predict(model_gam, newdata = uji, type = "response")),
+  Ridge = as.numeric(predict(model_ridge, newx = X_uji, s = lambda_ridge)),
+  LASSO = as.numeric(predict(model_lasso, newx = X_uji, s = lambda_lasso)),
+  GAM_Penalti = as.numeric(predict(model_gam_penalti, newdata = uji, type = "response")),
+  OLS_9 = as.numeric(predict(model_ols9, newdata = uji)),
+  GAM_Interaksi = as.numeric(predict(model_gam_interaksi, newdata = uji, type = "response")))
+pred_asli <- as.data.frame(lapply(pred_log, ke_asli))
+
+n <- nrow(X_latih)
+Z <- scale(X_latih, center = TRUE, scale = FALSE)
+Z <- sweep(Z, 2, sqrt(colMeans(Z^2)), "/")
+d <- svd(Z, nu = 0, nv = 0)$d
+edf_ridge <- 1 + sum(d^2 / (d^2 + n * lambda_ridge))
+kolom_aktif <- b_lasso[-1, 1] != 0
+edf_lasso <- qr(cbind(1, X_latih[, kolom_aktif, drop = FALSE]))$rank
+tabel_hasil <- data.frame(Model = names(pred_asli),
+  RMSE = sapply(pred_asli, function(p) rmse(uji$pm2.5, p)),
+  MAE = sapply(pred_asli, function(p) mae(uji$pm2.5, p)),
+  Jumlah_variabel = c(rep(length(prediktor), 3), length(variabel_aktif), jumlah_aktif_gam,
+                      length(prediktor_awal), length(prediktor)),
+  EDF = c(model_ols$rank, sum(model_gam$edf), edf_ridge, edf_lasso, sum(model_gam_penalti$edf),
+          model_ols9$rank, sum(model_gam_interaksi$edf)),
+  row.names = NULL)
+kable(tabel_hasil[order(tabel_hasil$RMSE), ], digits = 4, row.names = FALSE)
+```
+
+OLS pada tabel adalah OLS enam prediktor, sedangkan OLS_9 adalah patokan lengkap. Untuk membandingkan pengaruh metode dengan masukan sama, lihat OLS dan GAM enam prediktor. GAM_Interaksi juga menggunakan enam prediktor. Tiga variabel yang dikeluarkan dapat tetap berguna untuk prediksi meskipun saling berkaitan. Tidak dilakukan estimasi ulang seluruh metode dengan sembilan prediktor agar analisis tetap fokus pada ketentuan tugas.
+
+# Pemeriksaan asumsi dan penyebab penyimpangan
+
+Residual dihitung pada skala log data latih akhir. Residual vs fitted menilai bentuk efek, Q-Q menilai distribusi, scale-location menilai varians, ACF menilai korelasi waktu. Jam hilang tetap diindeks sebagai NA agar lag 1 berarti satu jam. Shapiro-Wilk menggunakan maksimal 5.000 residual yang dipilih merata; p-value dapat kurang andal karena autokorelasi. BP formal digunakan pada kedua OLS (dengan keterbatasan asumsi independensi); metode lain menggunakan indikator regresi bantu. |ACF| < 0,1 adalah ambang deskriptif, bukan uji independensi.
+
+```{r residual}
+pred_latih <- data.frame(
+  OLS = as.numeric(fitted(model_ols)),
+  GAM = as.numeric(fitted(model_gam)),
+  Ridge = as.numeric(predict(model_ridge, newx = X_latih, s = lambda_ridge)),
+  LASSO = as.numeric(predict(model_lasso, newx = X_latih, s = lambda_lasso)),
+  GAM_Penalti = as.numeric(fitted(model_gam_penalti)),
+  OLS_9 = as.numeric(fitted(model_ols9)),
+  GAM_Interaksi = as.numeric(fitted(model_gam_interaksi)))
+residual_model <- as.data.frame(lapply(pred_latih, function(p) latih$Y - p))
+
+musim <- factor(ifelse(latih$month %in% c(12, 1, 2), "Winter",
+                 ifelse(latih$month %in% 3:5, "Spring",
+                 ifelse(latih$month %in% 6:8, "Summer", "Autumn"))),
+                 levels = c("Winter", "Spring", "Summer", "Autumn"))
+```
+
+```{r grafik-residual, fig.height=8}
+jam_lengkap <- seq(min(latih$waktu), max(latih$waktu), by = "hour")
+ind_jam <- match(latih$waktu, jam_lengkap)
+acf_jam <- function(e, gambar = FALSE, judul = "ACF") {
+  e_jam <- rep(NA_real_, length(jam_lengkap))
+  e_jam[ind_jam] <- e
+  acf(e_jam, lag.max = 168, na.action = na.pass, plot = gambar, main = judul)
+}
+for (nama in names(pred_latih)) {
+  e <- residual_model[[nama]]
+  p <- pred_latih[[nama]]
+  par(mfrow = c(2, 2))
+  plot(p, e, pch = 16, cex = 0.25, main = paste(nama, "Residual vs Fitted"),
+       xlab = "Prediksi log", ylab = "Residual")
+  abline(h = 0, col = "red"); lines(lowess(p, e, delta = 0.01 * diff(range(p))), col = "blue", lwd = 2)
+  qqnorm(e, pch = 16, cex = 0.3, main = paste(nama, "Q-Q")); qqline(e, col = "red")
+  z <- sqrt(abs(e / sd(e)))
+  plot(p, z, pch = 16, cex = 0.25, main = paste(nama, "Scale-Location"),
+       xlab = "Prediksi log", ylab = "Akar |residual baku|")
+  lines(lowess(p, z, delta = 0.01 * diff(range(p))), col = "red", lwd = 2)
+  acf_jam(e, TRUE, paste(nama, "ACF residual"))
+}
+par(mfrow = c(1, 1))
+```
+
+```{r residual-prediktor, fig.height=7}
+cek_prediktor <- intersect(c("DEWP", "TEMP", "PRES", "Iws", "month", "hour"), prediktor)
+cek_prediktor <- head(cek_prediktor, 4)
+for (nama in names(residual_model)) {
+  par(mfrow = c(2, 2))
+  cek <- if (nama == "OLS_9") c("DEWP", "TEMP", "PRES", "Iws") else cek_prediktor
+  for (v in cek) {
+    plot(latih[[v]], residual_model[[nama]], pch = 16, cex = 0.2,
+         xlab = v, ylab = "Residual", main = paste(nama, v))
+    abline(h = 0, col = "red")
+  }
+}
+par(mfrow = c(1, 1))
+```
+
+```{r uji-asumsi}
+bp_ols <- lmtest::bptest(model_ols)
+bp_ols
+bp_ols9 <- lmtest::bptest(model_ols9)
+bp_ols9
+ind_normal <- unique(round(seq(1, nrow(latih), length.out = min(5000, nrow(latih)))))
+tabel_asumsi <- data.frame(Model = names(residual_model), Shapiro_p = NA_real_,
+                            Varians_p = NA_real_, ACF_1 = NA_real_,
+                            ACF_24 = NA_real_, ACF_168 = NA_real_)
+for (i in seq_along(residual_model)) {
+  e <- residual_model[[i]]
+  tabel_asumsi$Shapiro_p[i] <- shapiro.test(e[ind_normal])$p.value
+  bantu <- latih
+  bantu$e2 <- e^2
+  fit_var <- lm(reformulate(prediktor, response = "e2"), data = bantu)
+  nama <- names(residual_model)[i]
+  tabel_asumsi$Varians_p[i] <- if (nama == "OLS") bp_ols$p.value else
+    if (nama == "OLS_9") bp_ols9$p.value else
+      pchisq(nrow(bantu) * summary(fit_var)$r.squared, df = fit_var$rank - 1, lower.tail = FALSE)
+  a <- as.numeric(acf_jam(e)$acf)
+  tabel_asumsi[i, c("ACF_1", "ACF_24", "ACF_168")] <- a[c(2, 25, 169)]
+}
+tabel_tampil <- tabel_asumsi
+tabel_tampil$Shapiro_p <- format.pval(tabel_asumsi$Shapiro_p, digits = 3, eps = 1e-16)
+tabel_tampil$Varians_p <- format.pval(tabel_asumsi$Varians_p, digits = 3, eps = 1e-16)
+kable(tabel_tampil, digits = 6, row.names = FALSE)
+```
+
+## Normalitas
+
+Skewness dan excess kurtosis normal teoretis adalah nol. Persentase |z| > 3 sekitar 0,27% untuk normal. Bandingkan dengan Q-Q plot di atas. Ukuran sampel besar dapat mendeteksi penyimpangan kecil; ukuran momen dan uji bukan bukti sebab-akibat.
+
+```{r bentuk-residual}
+ukur_bentuk <- function(e) {
+  z <- (e - mean(e)) / sqrt(mean((e - mean(e))^2))
+  c(Skewness = mean(z^3), Excess_kurtosis = mean(z^4) - 3,
+    Persen_abs_z_diatas_3 = 100 * mean(abs(z) > 3))
+}
+tabel_bentuk <- as.data.frame(t(sapply(residual_model, ukur_bentuk)))
+kable(cbind(Model = rownames(tabel_bentuk), tabel_bentuk), digits = 5, row.names = FALSE)
+```
+
+## Homoskedastisitas
+
+Bandingkan varians antarmusim, antarjam dan kelompok prediksi. Rasio maksimum/minimum mendekati satu menunjukkan perbedaan lebih kecil, bukan bukti formal varians konstan.
+
+```{r varians-residual}
+kable(aggregate(residual_model, by = list(Musim = musim), FUN = var), digits = 5)
+kable(aggregate(residual_model, by = list(Jam = latih$hour), FUN = var), digits = 5)
+rasio_var <- function(v) {
+  v <- v[is.finite(v)]
+  if (!length(v) || min(v) <= 0) return(NA_real_)
+  max(v) / min(v)
+}
+kelompok_pred <- function(p) {
+  br <- unique(quantile(p, probs = seq(0, 1, 0.2), names = FALSE))
+  if (length(br) < 2) return(factor(rep("Konstan", length(p))))
+  cut(p, breaks = br, include.lowest = TRUE)
+}
+tabel_rasio <- do.call(rbind, lapply(names(residual_model), function(nama) {
+  e <- residual_model[[nama]]
+  grup <- kelompok_pred(pred_latih[[nama]])
+  data.frame(Model = nama,
+    Rasio_var_musim = rasio_var(tapply(e, musim, var)),
+    Rasio_var_jam = rasio_var(tapply(e, latih$hour, var)),
+    Rasio_var_prediksi = rasio_var(tapply(e, grup, var)))
+}))
+kable(tabel_rasio, digits = 4, row.names = FALSE)
+```
+
+## Autokorelasi
+
+ACF pada lag 1, 24 dan 168 jam sudah ada pada tabel uji asumsi. Plot berikut melihat pola residual dalam 14 hari awal. Korelasi kuat mengindikasikan ketergantungan waktu yang belum dijelaskan, bukan identifikasi penyebab tunggal.
+
+```{r residual-waktu, fig.height=7}
+ind_waktu <- which(latih$waktu < min(latih$waktu) + 14 * 24 * 3600)
+par(mfrow = c(3, 2))
+for (nama in names(residual_model)) {
+  plot(latih$waktu[ind_waktu], residual_model[[nama]][ind_waktu],
+       type = "p", pch = 16, cex = 0.4, xlab = "Waktu", ylab = "Residual log",
+       main = paste(nama, "14 hari awal"))
+  abline(h = 0, col = "red")
+}
+par(mfrow = c(1, 1))
+```
+
+# Percobaan tambahan: AR(1)
+
+AR(1) menargetkan korelasi galat: $e_t = \rho e_{t-1}+u_t$. `bam()` dengan fREML dan select = TRUE adalah pengembangan di luar contoh PPT. Rho dihitung dua tahap dari korelasi residual GAM berpenalti yang berjarak tepat satu jam, hanya pada data latih masing-masing. Setelah celah waktu, rangkaian direset (`AR.start`).
+
+```{r ar1}
+# Awal rangkaian setelah jam yang hilang
+latih_awal$AR_awal <- c(TRUE, diff(as.numeric(latih_awal$waktu)) != 3600)
+latih$AR_awal <- c(TRUE, diff(as.numeric(latih$waktu)) != 3600)
+
+rho_jam <- function(e, awal) {
+  i <- which(!awal)
+  cor(e[i], e[i - 1])
+}
+rho_awal <- rho_jam(residuals(gam_penalti_awal), latih_awal$AR_awal)
+rho_final <- rho_jam(residuals(model_gam_penalti), latih$AR_awal)
+stopifnot(is.finite(rho_awal), abs(rho_awal) < 1,
+          is.finite(rho_final), abs(rho_final) < 1)
+kable(data.frame(Data = c("2010-2012", "2010-2013"),
+  Rho = c(rho_awal, rho_final),
+  Jumlah_rangkaian = c(sum(latih_awal$AR_awal), sum(latih$AR_awal))), digits = 6)
+
+ar_awal <- mgcv::bam(rumus_gam(prediktor), data = latih_awal,
+  family = gaussian(), method = "fREML", select = TRUE,
+  knots = batas_siklus[intersect(names(batas_siklus), prediktor)],
+  rho = rho_awal, AR.start = AR_awal)
+model_ar <- mgcv::bam(rumus_gam(prediktor), data = latih,
+  family = gaussian(), method = "fREML", select = TRUE,
+  knots = batas_siklus[intersect(names(batas_siklus), prediktor)],
+  rho = rho_final, AR.start = AR_awal)
+summary(model_ar)
+cat("Konvergensi GAM AR(1):", model_ar$converged, "\n")
+```
+
+## Diagnostik AR(1)
+
+Gunakan residual terkoreksi `std.rsd` untuk menilai korelasi tersisa; residual mentah tidak harus independen jika korelasinya dimodelkan. Bandingkan bentuk distribusi, varians, dan ACF secara deskriptif.
+
+```{r diagnostik-ar1, fig.height=8}
+e_sebelum <- residual_model$GAM_Penalti
+e_ar_mentah <- latih$Y - as.numeric(fitted(model_ar))
+e_ar_koreksi <- as.numeric(model_ar$std.rsd)
+stopifnot(length(e_ar_koreksi) == nrow(latih), all(is.finite(e_ar_koreksi)))
+e_banding <- list(GAM_Penalti = e_sebelum,
+  AR1_mentah = e_ar_mentah, AR1_terkoreksi = e_ar_koreksi)
+
+tabel_ar <- do.call(rbind, lapply(names(e_banding), function(nama) {
+  e <- e_banding[[nama]]
+  a <- as.numeric(acf_jam(e)$acf)
+  data.frame(Residual = nama,
+    Shapiro_p = format.pval(shapiro.test(e[ind_normal])$p.value, digits = 3, eps = 1e-16),
+    Skewness = unname(ukur_bentuk(e)[1]),
+    Excess_kurtosis = unname(ukur_bentuk(e)[2]),
+    ACF_1 = a[2], ACF_24 = a[25], ACF_168 = a[169],
+    Rasio_var_musim = rasio_var(tapply(e, musim, var)),
+    Rasio_var_jam = rasio_var(tapply(e, latih$hour, var)))
+}))
+kable(tabel_ar, digits = 6, row.names = FALSE)
+kable(aggregate(as.data.frame(e_banding), by = list(Musim = musim), FUN = var), digits = 5)
+
+par(mfrow = c(3, 2))
+for (nama in names(e_banding)) {
+  e <- e_banding[[nama]]
+  qqnorm(e, main = paste(nama, "Q-Q"), pch = 16, cex = 0.25)
+  qqline(e, col = "red")
+  acf_jam(e, TRUE, paste(nama, "ACF"))
+}
+par(mfrow = c(1, 1))
+```
+
+## Akurasi AR(1)
+
+Prediksi hanya fungsi rata-rata dari cuaca dan waktu, tanpa residual atau PM2.5 aktual sebelumnya. Ini bukan ramalan bersyarat satu jam. Perbandingan juga mencakup perbedaan algoritme gam (REML) dan bam (fREML).
+
+```{r evaluasi-ar1}
+p_ar_valid <- ke_asli(as.numeric(predict(ar_awal, newdata = validasi, type = "response")))
+p_ar_uji <- ke_asli(as.numeric(predict(model_ar, newdata = uji, type = "response")))
+kable(data.frame(Model = c("GAM_Penalti", "GAM_Penalti_AR1"),
+  RMSE_validasi = c(rmse(validasi$pm2.5, ke_asli(pred_validasi$GAM_Penalti)),
+                    rmse(validasi$pm2.5, p_ar_valid)),
+  MAE_validasi = c(mae(validasi$pm2.5, ke_asli(pred_validasi$GAM_Penalti)),
+                   mae(validasi$pm2.5, p_ar_valid)),
+  RMSE_uji = c(rmse(uji$pm2.5, pred_asli$GAM_Penalti), rmse(uji$pm2.5, p_ar_uji)),
+  MAE_uji = c(mae(uji$pm2.5, pred_asli$GAM_Penalti), mae(uji$pm2.5, p_ar_uji)),
+  EDF = c(sum(model_gam_penalti$edf), sum(model_ar$edf))), digits = 4, row.names = FALSE)
+```
+
+# Kesimpulan
+
+Tentukan model berdasarkan RMSE, MAE dan EDF, lalu jelaskan keterbatasan diagnostik. Model dengan galat terkecil dapat dipertimbangkan untuk prediksi titik, tetapi rekomendasi juga mempertimbangkan diagnostik dan interpretasi. Akurasi tinggi tidak otomatis menjamin inferensi atau interval yang andal. Penalti mengontrol kompleksitas; AR(1) menargetkan autokorelasi. Hasil Shapiro dan rasio varians harus tetap dibahas. Perbaikan autokorelasi tidak menjamin normalitas maupun varians konstan.
+
+```{r ringkasan, results='asis'}
+terbaik <- tabel_hasil[which.min(tabel_hasil$RMSE), ]
+cat("Model dengan RMSE terkecil:", terbaik$Model,
+    "(RMSE =", round(terbaik$RMSE, 4), "; MAE =", round(terbaik$MAE, 4), ").\n\n")
+utama <- tabel_hasil[!tabel_hasil$Model %in% c("OLS_9", "GAM_Interaksi"), ]
+terbaik_utama <- utama[which.min(utama$RMSE), ]
+cat("Model terbaik di antara lima model utama:", terbaik_utama$Model,
+    "(RMSE =", round(terbaik_utama$RMSE, 4), "; MAE =", round(terbaik_utama$MAE, 4), ").\n\n")
+cat("Diagnostik residual model dengan RMSE terkecil:\n\n")
+print(kable(tabel_tampil[tabel_tampil$Model == terbaik$Model, ], digits = 6, row.names = FALSE))
+cat("\n\n")
+cat("ACF lag 1 sebelum dan setelah koreksi AR(1):",
+    round(tabel_ar$ACF_1[1], 6), "dan", round(tabel_ar$ACF_1[3], 6), ".\n\n")
+```
+
+# Referensi dan catatan reproduksibilitas
+
+- UCI Machine Learning Repository. Beijing PM2.5 Data.
+- James, G., Witten, D., Hastie, T. & Tibshirani, R. (2021). *An Introduction to Statistical Learning*, edisi 2, Bab 6–7.
+- Wood, S. N. (2017). *Generalized Additive Models: An Introduction with R*, edisi 2.
+- Dokumentasi mgcv, Generalized Additive Model Selection: <https://stat.ethz.ch/R-manual/R-devel/library/mgcv/help/gam.selection.html>.
+- Materi perkuliahan Pak Riki, Minggu 9 (GAM dan nonlinearitas), Minggu 10 (GAM vs GLM vs OLS, spline siklik), Minggu 11 (Ridge dan LASSO; slide 34 dan 39 untuk GAM dengan `select = TRUE`, slide 36 untuk kriteria smooth aktif EDF > 0,5, serta slide 37 untuk pemeriksaan residual ulang), Minggu 12 (validasi dengan memperhatikan urutan waktu).
+- Ketentuan Tugas Besar GAM, Ridge, LASSO, dan GAM Berpenalti. Kelima model utama dan dua pembanding tambahan dibandingkan pada data uji yang sama; percobaan AR(1) dilaporkan terpisah.
+
+- Dokumentasi mgcv, bam: <https://stat.ethz.ch/R-manual/R-devel/library/mgcv/html/bam.html> (percobaan AR(1) tambahan).
+
+Catatan penggunaan AI: ChatGPT membantu penggabungan revisi Ridge, penyusunan kode GAM berpenalti dan diagnostik residual, percobaan AR(1) tambahan, penggabungan OLS lengkap dan GAM interaksi, serta perapian alur dan penjelasan. Kelompok perlu memeriksa ulang hasil dan mempertanggungjawabkan pemilihan model, interpretasi, dan rekomendasi.
+
+```{r session}
+sessionInfo()
+```
